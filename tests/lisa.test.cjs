@@ -239,3 +239,113 @@ test("PDF extraction avoids timer yields that stall in Workers", async () => {
     global.setTimeout = originalTimer;
   }
 });
+
+test("120-page text PDFs use one conversion and preserve every source page", async () => {
+  const { PDFDocument } = require("pdf-lib");
+  const { extractPDFPages } = require("../workers/lisa/parse.ts");
+  const pdf = await PDFDocument.create();
+  for (let i = 0; i < 120; i++) pdf.addPage();
+  const bytes = await pdf.save();
+  let conversions = 0;
+  const pages = await extractPDFPages(pdf, bytes, {
+    toMarkdown: async (file, options) => {
+      conversions++;
+      assert.equal(file.blob.size, bytes.length);
+      assert.equal(options.conversionOptions.pdf.images.convert, false);
+      return {
+        format: "markdown",
+        data: Array.from(
+          { length: 120 },
+          (_, i) =>
+            `### Page ${i + 1}\nOriginal page ${i + 1}: disclosed policy terms and ledger information for source verification.`,
+        ).join("\n"),
+      };
+    },
+    run: async () => {
+      throw new Error("Text PDFs must not invoke vision");
+    },
+  });
+  assert.equal(conversions, 1);
+  assert.equal(pages.length, 120);
+  assert.deepEqual(
+    pages.map((p) => p.pageNumber),
+    Array.from({ length: 120 }, (_, i) => i + 1),
+  );
+  assert.match(pages[119].text, /Original page 120/);
+});
+
+test("ambiguous PDF page markers fail closed instead of fabricating citations", () => {
+  const { splitConvertedPages } = require("../workers/lisa/parse.ts");
+  assert.deepEqual(
+    splitConvertedPages("### Page 1\r\nfirst\r\n### Page 2\r\nsecond", 2),
+    ["first", "second"],
+  );
+  for (const text of [
+    "unpaginated document",
+    "### Page 1\none\n### Page 1\nduplicate",
+    "### Page 2\ntwo\n### Page 1\none",
+    "### Page 1\none",
+  ]) {
+    assert.throws(
+      () => splitConvertedPages(text, 2),
+      /reliable page boundaries/,
+    );
+  }
+});
+
+test("scan fallback has a document-wide request budget, including image-heavy PDFs", async () => {
+  const { PDFDocument, PDFName } = require("pdf-lib");
+  const {
+    extractPDFPages,
+    MAX_VISION_PAGES,
+  } = require("../workers/lisa/parse.ts");
+  const pdf = await PDFDocument.create();
+  const image = pdf.context.register(
+    pdf.context.stream(new Uint8Array([255, 216, 255, 217]), {
+      Type: "XObject",
+      Subtype: "Image",
+      Width: 600,
+      Height: 800,
+      Filter: "DCTDecode",
+    }),
+  );
+  for (let i = 0; i < 120; i++) {
+    const page = pdf.addPage();
+    page.node.set(
+      PDFName.of("Resources"),
+      pdf.context.obj({ XObject: { Scan: image, SecondScan: image } }),
+    );
+  }
+  let calls = 0;
+  const pages = await extractPDFPages(pdf, await pdf.save(), {
+    toMarkdown: async () => ({
+      format: "markdown",
+      data: Array.from({ length: 120 }, (_, i) => `### Page ${i + 1}\n`).join(
+        "\n",
+      ),
+    }),
+    run: async () => {
+      calls++;
+      return {
+        choices: [
+          {
+            message: {
+              content:
+                "Transcribed source text from a fictional scan for verifying the bounded vision request budget.",
+            },
+            finish_reason: "stop",
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(calls, MAX_VISION_PAGES);
+  assert.equal(
+    pages.filter((p) => p.method === "vision").length,
+    MAX_VISION_PAGES,
+  );
+  assert.equal(
+    pages.filter((p) => p.method === "unreadable").length,
+    120 - MAX_VISION_PAGES,
+  );
+});
